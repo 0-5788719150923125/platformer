@@ -23,10 +23,10 @@ This module creates no AWS resources - it's a pure data pipeline. Takes applicat
 - installs and enables `stack-<name>.service`, so the stack comes back after a reboot
 - runs `docker compose up -d`, with `--build` when the commit or `.env` changed
 
-With `command`, the repository's own launcher runs instead of `docker compose up -d`: the unit runs the command (a shell command, run by bash from the project directory, with the `.env` in its environment and `COMPOSE_PROJECT_NAME` set to the app's name) in the foreground and keeps it running (`Restart=always`). It restarts when the commit, `.env` or command changes; builds are the launcher's business. `stop_command` runs whenever the unit stops, and any containers left in the project after it (including `docker compose run` one-offs, which `down` ignores) are removed. `fragments/praxis.yaml` runs Praxis this way:
+With `command`, the repository's own launcher runs instead of `docker compose up -d`: the unit runs the command (a shell command, run by bash from the project directory, with the `.env` in its environment and `COMPOSE_PROJECT_NAME` set to the app's name) in the foreground and keeps it running (`Restart=always`). It restarts when the commit, `.env` or command changes; builds are the launcher's business. `stop_command` runs whenever the unit stops, and any containers left in the project after it (including `docker compose run` one-offs, which `down` ignores) are removed. `fragments/praxis.yaml` runs Praxis this way (its `PRAXIS_HOST` in `environment` makes the launcher put Traefik and HTTPS in front of the run):
 
 ```yaml
-      command: ./launch compose --alpha --device cpu --port 80 --host-name alpha.src.eco --headless --no-dashboard
+      command: ./launch compose --alpha --device cpu --port 2100 --host-name https://alpha.src.eco --headless --no-dashboard
       stop_command: ./launch stop
 ```
 

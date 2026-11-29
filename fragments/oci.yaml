@@ -61,7 +61,8 @@ services:
         # workspace): a security group on docker-3 only, declared even though
         # the shared security list allows 80, so this host's needs stand on
         # their own. Attaching it was an in-place VNIC update; rules change
-        # without touching the instance.
+        # without touching the instance. Both ports belong to Praxis's Traefik.
         ingress:
-          - { protocol: tcp, ports: "80", description: "praxis: web app (--port 80)" }
+          - { protocol: tcp, ports: "80", description: "praxis: Traefik (HTTP, redirects to HTTPS)" }
+          - { protocol: tcp, ports: "443", description: "praxis: Traefik (HTTPS, Let's Encrypt TLS-ALPN)" }
 

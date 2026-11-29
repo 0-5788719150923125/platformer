@@ -1,6 +1,7 @@
 # Praxis (github.com/0-5788719150923125/praxis): the built-in alpha experiment
 # in Docker on docker-3, the free tier's Arm host (Oracle Linux 9, 4 OCPU /
-# 24 GB, no GPU). Deployed with the management workspace:
+# 24 GB, no GPU), served over HTTPS at https://alpha.src.eco. Deployed with the
+# management workspace:
 #   terraform workspace select management   (terraform.tfvars.management)
 #
 # The `compose` application type checks out the repository and, because this
@@ -8,36 +9,47 @@
 # -d`: stack-praxis.service runs the command from the checkout in the
 # foreground and keeps it running (also after reboots, e.g. a patch window).
 # The launcher does the rest: it picks compose.ARM.yml on Arm (CPU build,
-# ubuntu:24.04 base), builds the image when its inputs change, and runs the
-# trainer in a container. The service restarts when the commit or the command
-# changes (the association converges every 30 minutes). Lifecycle:
-# applications/scripts/compose-stack.sh.
+# ubuntu:24.04 base), builds the image when its inputs change, starts Traefik
+# because PRAXIS_HOST is set (see below), and runs the trainer in a container
+# that answers to "agent" on the project network. The service restarts when
+# the commit, the .env or the command changes (the association converges
+# every 30 minutes). Lifecycle: applications/scripts/compose-stack.sh.
 #
 #   --device cpu     alpha asks for cuda:0; docker-3 has no GPU
-#   --port 80        a standard web app: Docker publishes 80:80, and the
-#                    container may bind it. Explicit, so the launcher never
-#                    rolls it to another port.
-#   --host-name alpha.src.eco
-#                    the A record for docker-3 (Praxis names the server by it;
-#                    the UI works under any origin)
+#   --port 2100      the port Traefik proxies to. Explicit, so the launcher
+#                    never rolls it to another one. The run publishes it on
+#                    the host, but no cloud firewall rule opens it.
+#   --host-name https://alpha.src.eco
+#                    the public URL. Praxis treats an https:// host name as
+#                    the run's address (its git URL becomes
+#                    https://alpha.src.eco/praxis, not ...:2100/praxis); the
+#                    server binds 0.0.0.0 either way
 #   --headless --no-dashboard
-#                    server mode: no terminal UI (there's no TTY under systemd),
-#                    web streaming stays on
+#                    server mode: no terminal UI (there's no TTY under
+#                    systemd), web streaming stays on
+#
+# HTTPS: with PRAXIS_HOST set (environment below, so it lands in the .env),
+# `./launch compose` starts Praxis's Traefik (compose.yml, `public` profile)
+# before the run: host ports 80 (redirects to HTTPS) and 443, a Let's Encrypt
+# certificate for PRAXIS_HOST (TLS-ALPN challenge, so 443 must be reachable),
+# proxying to http://agent:2100. The certificate lives in the project's
+# `certificates` volume, which outlives containers.
 #
 # `./launch stop` stops the run gracefully (the trainer gets 60s to save its
-# state); the service runs it on every stop, then removes any leftovers.
-# Logs: journalctl -u stack-praxis on docker-3.
+# state) and leaves Traefik up; the service runs it on every stop, then removes
+# every container left in the project, Traefik included. The next start brings
+# Traefik back with the stored certificate. Logs: journalctl -u stack-praxis
+# on docker-3; Traefik's: docker logs praxis-traefik-1.
 #
-# The web app listens on 0.0.0.0:80 in the container and Docker publishes it
-# (which bypasses the host firewall). In the cloud firewall, docker-3's own
-# network security group opens TCP 80 (oci workspace, fragments/oci.yaml,
-# oci.ingress on the arm class); the subnet's shared security list allows 80
-# too. Praxis also publishes 29500 (torch distributed); nothing opens it in the
-# cloud firewall. The web UI calls its API at window.location.origin, so it
-# works under any hostname.
+# Docker publishes 80 and 443 itself (which bypasses the host firewall). In the
+# cloud firewall, docker-3's own network security group opens TCP 80 and 443
+# (oci workspace, fragments/oci.yaml, oci.ingress on the arm class); apply that
+# first, or the certificate challenge fails. Praxis also publishes 29500 (torch
+# distributed); nothing opens it in the cloud firewall.
 #
-# Open it at http://alpha.src.eco (an A record to docker-3's public IP,
-# 129.159.66.224; OCI gives instances no public hostname to CNAME to).
+# DNS: alpha.src.eco is an A record to docker-3's public IP, 129.159.66.224
+# (OCI gives instances no public hostname to CNAME to). It must stay DNS-only
+# (not proxied by Cloudflare), or Let's Encrypt can't reach Traefik.
 
 services:
   applications:
@@ -45,8 +57,11 @@ services:
       type: compose
       repository: https://github.com/0-5788719150923125/praxis.git
       ref: main
-      command: ./launch compose --alpha --device cpu --port 80 --host-name alpha.src.eco --headless --no-dashboard
+      command: ./launch compose --alpha --device cpu --port 2100 --host-name https://alpha.src.eco --headless --no-dashboard
       stop_command: ./launch stop
+      environment:
+        # Turns on Praxis's Traefik; its router rule and certificate name
+        PRAXIS_HOST: alpha.src.eco
       # Authenticated Hub downloads (no anonymous rate limits). The token comes
       # from huggingface.yaml (load it in this workspace too); docker-3 reads it
       # from Secrets Manager at deploy time into the stack's .env, which
