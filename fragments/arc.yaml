@@ -1,7 +1,8 @@
 # Praxis AI Agents Framework - Arc Environment
 # Single-node CPU instance for development/testing
 # Repository: https://github.com/0-5788719150923125/praxis
-# Deploy with: fragments = ["praxis-arc"]
+# Deploy with: fragments = ["arc", "huggingface"]
+# (the praxis playbook reads the HF token that huggingface.yaml provides)
 
 matrix:
   tenants:
@@ -13,13 +14,6 @@ services:
     zone: arc.src.eco
     aliases:
       arc.src.eco: praxis-arc
-
-  secrets:
-    huggingface/hf_token:
-      source_secret_id: "HF_TOKEN"
-      source_provider: "dotenv"
-      description: "HuggingFace API token for authenticated model downloads"
-      access: account
 
   compute:
     praxis-arc:

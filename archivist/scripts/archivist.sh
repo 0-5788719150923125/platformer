@@ -79,7 +79,7 @@ if [ -n "${ARCHIVIST_FRAGMENT_FILES:-}" ]; then
 fi
 
 # Step 2b: Filter fragments/ to only resolved fragments
-# ARCHIVIST_FRAGMENTS is a comma-separated list set by Terraform (e.g., "praxis-cpu-test,praxis-imaging").
+# ARCHIVIST_FRAGMENTS is a comma-separated list set by Terraform (e.g., "cpu-test,imaging").
 # Any fragments/*.yaml not in the list is removed from the archive.
 if [ -n "${ARCHIVIST_FRAGMENTS:-}" ] && [ -d "$TMP_DIR/fragments" ]; then
   IFS=',' read -ra KEEP_FRAGMENTS <<< "$ARCHIVIST_FRAGMENTS"

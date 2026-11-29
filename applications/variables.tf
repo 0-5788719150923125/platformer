@@ -71,6 +71,15 @@ variable "config" {
     directory  = optional(string)           # Checkout location (default: /opt/stacks/<name>)
     profiles   = optional(list(string), []) # Compose profiles to run (becomes COMPOSE_PROFILES)
     ports      = optional(list(string), []) # Host firewall openings, e.g. "443/tcp", "51000-51999/udp"
+    # A shell command run from the project directory instead of `docker compose
+    # up -d`, for repos with their own launcher (e.g. "./launch compose --flag").
+    # The stack's unit runs it in the foreground and keeps it running.
+    command      = optional(string)
+    stop_command = optional(string) # Run when the unit stops, e.g. "./launch stop" (default: none)
+    # Secrets for the stack's .env: env var name -> key under services.secrets
+    # (e.g. HF_TOKEN = "huggingface/hf_token"). The host reads each value at
+    # deploy time; only the secret's ARN is in the SSM document.
+    secrets = optional(map(string), {})
 
     # Ansible deployment
     playbook      = optional(string)                 # Playbook directory name in applications/ansible/ or <module>/ansible/
@@ -134,4 +143,46 @@ variable "config" {
     ])
     error_message = "hosts is supported for ssm and compose applications."
   }
+
+  validation {
+    condition = alltrue(flatten([
+      for app_name, app_config in var.config : [
+        for env_name, key in app_config.secrets :
+        app_config.type == "compose" && can(regex("^[A-Za-z_][A-Za-z0-9_]*$", env_name))
+      ]
+    ]))
+    error_message = "secrets are for compose applications, keyed by environment variable names (letters, digits, _)."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for app_name, app_config in var.config : [
+        for env_name, key in app_config.secrets : contains(keys(var.secret_arns), key)
+      ]
+    ]))
+    error_message = "Every key in an application's secrets must be declared under services.secrets (e.g. load the huggingface fragment for huggingface/hf_token). Declared: ${join(", ", keys(var.secret_arns))}"
+  }
+
+  validation {
+    condition = alltrue([
+      for app_name, app_config in var.config :
+      (app_config.command == null && app_config.stop_command == null) || (
+        app_config.type == "compose" && try(trimspace(app_config.command), "") != ""
+      )
+    ])
+    error_message = "command and stop_command are for compose applications, and stop_command needs a command."
+  }
+}
+
+# From the secrets module: services.secrets key -> Secrets Manager ARN
+variable "secret_arns" {
+  description = "Secrets that applications may name in `secrets`: key under services.secrets -> ARN"
+  type        = map(string)
+  default     = {}
+}
+
+variable "aws_region" {
+  description = "Region of the secrets (hosts read them at deploy time)"
+  type        = string
+  default     = null
 }

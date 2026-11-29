@@ -18,7 +18,8 @@ FAIL=0
 
 cleanup() {
   docker compose --project-name "$NAME" --profile extra down --remove-orphans --volumes >/dev/null 2>&1 || true
-  docker volume rm "${NAME}_data" >/dev/null 2>&1 || true
+  docker ps -aq --filter "label=com.docker.compose.project=${NAME}c" | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker volume rm "${NAME}_data" "${NAME}c_data" >/dev/null 2>&1 || true
   docker image rm "$NAME-app" >/dev/null 2>&1 || true
   rm -rf "$ROOT"
 }
@@ -83,6 +84,21 @@ services:
 volumes:
   data:
 EOF
+# An alternative compose file, chosen by COMPOSE_FILE in the .env
+cat >"$REPO/deploy/compose.alt.yaml" <<'EOF'
+include:
+  - compose.yaml
+services:
+  app:
+    labels:
+      stack.test: alt
+EOF
+# A launcher of the repo's own, for command stacks: records where it ran and its arguments
+cat >"$REPO/deploy/launch.sh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$PWD" "$@" >"${OUT:-/dev/null}"
+EOF
+chmod +x "$REPO/deploy/launch.sh"
 echo 'FROM docker.io/library/busybox:1.36' >"$REPO/deploy/Dockerfile"
 echo '.env' >"$REPO/.gitignore"
 git -C "$REPO" init -q -b main
@@ -148,6 +164,49 @@ check "new commit is checked out" "[ \"\$(git -C '$CHECKOUT' rev-parse HEAD)\" =
 check "new commit rebuilds" "grep -q 'checked out main' '$ROOT/out4' && grep -q 'source or environment changed' '$ROOT/out4'"
 check "untracked .env survives the checkout" "grep -q bye '$CHECKOUT/deploy/.env'"
 
+# --- COMPOSE_FILE from the .env -------------------------------------------------------------
+# SSM runs the script from a directory of its own, and compose resolves
+# COMPOSE_FILE against the working directory, so run it from somewhere else.
+echo "COMPOSE_FILE='compose.alt.yaml'" >>"$ENVFILE"
+(cd "$ROOT" && PORTS="51000-51001/udp" run) >"$ROOT/out6" 2>&1 || { cat "$ROOT/out6"; bad "COMPOSE_FILE up exits 0"; }
+check "COMPOSE_FILE from .env picks the compose file, from any working directory" "[ \"\$(docker inspect \"\$(app_id)\" --format '{{index .Config.Labels \"stack.test\"}}')\" = alt ]"
+
+# --- secrets ----------------------------------------------------------------------------------
+# A fake aws CLI serving secrets from files: $FAKE_SECRETS/<name part of the ARN>
+export FAKE_SECRETS="$ROOT/secrets"
+mkdir -p "$FAKE_SECRETS/platformer/test/huggingface"
+cat >"$FAKES/aws" <<'EOF'
+#!/bin/bash
+echo "aws $1 $2" >>"$FAKE_LOG"
+[ "$1 $2" = "secretsmanager get-secret-value" ] || exit 2
+while [ $# -gt 0 ]; do case "$1" in --secret-id) id=$2; shift ;; --region) region=$2; shift ;; esac; shift; done
+[ "$region" = us-test-1 ] || { echo "wrong region" >&2; exit 254; }
+f="$FAKE_SECRETS/${id##*:secret:}"
+[ -f "$f" ] || { echo "ResourceNotFoundException" >&2; exit 254; }
+cat "$f"
+EOF
+chmod +x "$FAKES/aws"
+SECRET="$FAKE_SECRETS/platformer/test/huggingface/hf_token-AbCd"
+ARN="arn:aws:secretsmanager:us-test-1:123456789012:secret:platformer/test/huggingface/hf_token-AbCd"
+srun() { STACK_SECRETS="HF_TOKEN=$ARN" STACK_REGION=us-test-1 PORTS="51000-51001/udp" run; }
+
+printf 'hf_s3cr3t' >"$SECRET"
+srun >"$ROOT/out_s1" 2>&1 || { cat "$ROOT/out_s1"; bad "secrets up exits 0"; }
+check "secrets: the value is appended to the .env" "grep -qx \"HF_TOKEN='hf_s3cr3t'\" '$CHECKOUT/deploy/.env' && grep -q '^GREETING=' '$CHECKOUT/deploy/.env'"
+check "secrets: the .env stays private" "[ \"\$(stat -c %a '$CHECKOUT/deploy/.env')\" = 600 ]"
+check "secrets: the value never reaches the output" "! grep -q hf_s3cr3t '$ROOT/out_s1' && grep -q 'secret HF_TOKEN: platformer/test/huggingface/hf_token-AbCd' '$ROOT/out_s1'"
+check "secrets: a new secret counts as a changed environment" "grep -q 'source or environment changed' '$ROOT/out_s1'"
+srun >"$ROOT/out_s2" 2>&1 || { cat "$ROOT/out_s2"; bad "secrets no-op exits 0"; }
+check "secrets: an unchanged secret changes nothing" "! grep -q 'source or environment changed' '$ROOT/out_s2'"
+printf 'hf_r0tated' >"$SECRET"
+srun >"$ROOT/out_s3" 2>&1 || { cat "$ROOT/out_s3"; bad "secrets rotation exits 0"; }
+check "secrets: a rotated secret is picked up and recreates the stack" "grep -qx \"HF_TOKEN='hf_r0tated'\" '$CHECKOUT/deploy/.env' && grep -q 'source or environment changed' '$ROOT/out_s3'"
+check "secrets: no region fails" "! STACK_SECRETS=\"HF_TOKEN=$ARN\" run >/dev/null 2>&1"
+check "secrets: an unreadable secret fails" "! STACK_SECRETS=\"HF_TOKEN=${ARN}x\" STACK_REGION=us-test-1 run >/dev/null 2>&1"
+printf "it's" >"$SECRET"
+check "secrets: a value the .env can't hold fails" "! srun >/dev/null 2>&1"
+rm -f "$FAKES/aws"
+
 # --- unit entry points ------------------------------------------------------------------------
 PATH="$FAKES:$PATH" STACK_STATE_DIR="$ROOT/state" bash "$ROOT/lib/compose-stack.sh" unfirewall "$NAME"
 check "unfirewall removes the rules" "[ \"\$(fw_rules)\" = 0 ]"
@@ -170,6 +229,52 @@ check "down disables and removes the unit" "grep -q 'systemctl disable --now sta
 check "down removes the checkout and state" "[ ! -e '$CHECKOUT' ] && [ ! -e '$ROOT/state/$NAME' ]"
 ACTION=down run >/dev/null 2>&1
 check "down is idempotent" "[ \$? -eq 0 ]"
+
+# --- command stacks ------------------------------------------------------------------------------
+# A repo with its own launcher: the unit runs STACK_COMMAND in the foreground.
+CNAME="${NAME}c"
+CDIR="$ROOT/opt/stacks/$CNAME"
+CSTATE="$ROOT/state/$CNAME"
+CUNIT="$ROOT/units/stack-$CNAME.service"
+ENVFILE="$ROOT/cmd.env"
+printf "IMAGE_NAME='%s'\nGREETING='hi'\n" "$NAME-app" >"$ENVFILE"
+cmd_run() { TEST_NAME="$CNAME" TEST_DIR="$CDIR" STACK_COMMAND="$1" STACK_STOP_COMMAND="${2:-}" run; }
+cmd_containers() { docker ps -aq --filter "label=com.docker.compose.project=$CNAME"; }
+
+: >"$FAKE_LOG"
+cmd_run "./launch.sh --alpha 'two words'" "./launch.sh stop" >"$ROOT/out7" 2>&1 || { cat "$ROOT/out7"; bad "command up exits 0"; }
+check "command: unit runs the start script in the foreground, kept running" "grep -q '^Type=simple' '$CUNIT' && grep -qx 'ExecStart=/bin/bash $CSTATE/start' '$CUNIT' && grep -qx 'Restart=always' '$CUNIT'"
+check "command: unit stops with the stop command, then reaps and closes the firewall" "grep -qx 'ExecStop=/bin/bash $CSTATE/stop' '$CUNIT' && grep -qx 'ExecStopPost=$ROOT/lib/compose-stack.sh reap $CNAME' '$CUNIT' && grep -qx 'ExecStopPost=$ROOT/lib/compose-stack.sh unfirewall $CNAME' '$CUNIT'"
+check "command: the .env and the project name reach the command" "grep -qx 'EnvironmentFile=-$CDIR/deploy/.env' '$CUNIT' && grep -qx 'Environment=COMPOSE_PROJECT_NAME=$CNAME' '$CUNIT'"
+check "command: the script itself starts no containers" "[ -z \"\$(cmd_containers)\" ]"
+check "command: first run (re)starts the unit" "grep -q 'systemctl restart stack-$CNAME.service' '$FAKE_LOG'"
+OUT="$ROOT/launched" bash "$CSTATE/start"
+check "command: runs from the project dir, arguments as written" "[ \"\$(cat '$ROOT/launched')\" = \"\$(printf '%s\n' '$CDIR/deploy' --alpha 'two words')\" ]"
+
+: >"$FAKE_LOG"
+cmd_run "./launch.sh --alpha 'two words'" "./launch.sh stop" >"$ROOT/out8" 2>&1 || { cat "$ROOT/out8"; bad "command no-op exits 0"; }
+check "command: no-op run only makes sure the unit is started" "grep -q 'systemctl start stack-$CNAME.service' '$FAKE_LOG' && ! grep -q 'systemctl restart' '$FAKE_LOG'"
+
+: >"$FAKE_LOG"
+cmd_run "./launch.sh --beta" >"$ROOT/out9" 2>&1 || { cat "$ROOT/out9"; bad "command change exits 0"; }
+check "command: a new command restarts the unit" "grep -q 'systemctl restart stack-$CNAME.service' '$FAKE_LOG' && grep -qx -- './launch.sh --beta' '$CSTATE/start'"
+check "command: without a stop command there is no ExecStop" "! grep -q '^ExecStop=' '$CUNIT' && [ ! -e '$CSTATE/stop' ]"
+
+# Compose labels every container of a project, `compose run` one-offs included
+docker run -d --label "com.docker.compose.project=$CNAME" --label com.docker.compose.oneoff=True docker.io/library/busybox:1.36 sleep 3600 >/dev/null
+PATH="$FAKES:$PATH" bash "$ROOT/lib/compose-stack.sh" reap "$CNAME" >/dev/null
+check "reap removes the project's leftover containers" "[ -z \"\$(cmd_containers)\" ]"
+
+: >"$FAKE_LOG"
+TEST_NAME="$CNAME" TEST_DIR="$CDIR" run >"$ROOT/out10" 2>&1 || { cat "$ROOT/out10"; bad "switch to compose exits 0"; }
+check "switching to a compose stack stops the command unit first" "grep -q 'systemctl stop stack-$CNAME.service' '$FAKE_LOG' && grep -qx 'Type=oneshot' '$CUNIT' && [ -n \"\$(cmd_containers)\" ]"
+: >"$FAKE_LOG"
+cmd_run "./launch.sh --alpha" "./launch.sh stop" >"$ROOT/out11" 2>&1 || { cat "$ROOT/out11"; bad "switch to command exits 0"; }
+check "switching back stops the compose unit first" "grep -q 'systemctl stop stack-$CNAME.service' '$FAKE_LOG' && grep -qx 'Type=simple' '$CUNIT'"
+
+: >"$FAKE_LOG"
+ACTION=down cmd_run "./launch.sh --alpha" "./launch.sh stop" >"$ROOT/out12" 2>&1 || { cat "$ROOT/out12"; bad "command down exits 0"; }
+check "command down: unit disabled, leftovers reaped, checkout and state removed" "grep -q 'systemctl disable --now stack-$CNAME.service' '$FAKE_LOG' && [ -z \"\$(cmd_containers)\" ] && [ ! -e '$CDIR' ] && [ ! -e '$CSTATE' ]"
 
 echo
 echo "$PASS passed, $FAIL failed"

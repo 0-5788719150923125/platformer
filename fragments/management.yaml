@@ -6,7 +6,7 @@
 # Deploy with: fragments = ["management"]   (see terraform.tfvars.management)
 #
 # Registration: pull the code/id and region from `terraform output hybrid_activations`,
-# then run on each OCI host:
+# then run on each OCI host (linux_arm64 instead of linux_amd64 on Arm hosts like docker-3):
 #   curl https://amazon-ssm-<region>.s3.<region>.amazonaws.com/latest/linux_amd64/ssm-setup-cli -o /tmp/ssm/ssm-setup-cli
 #   chmod +x /tmp/ssm/ssm-setup-cli
 #   sudo /tmp/ssm/ssm-setup-cli \
@@ -24,7 +24,7 @@ services:
   configuration-management:
     # SSM hygiene for the OCI hosts: software inventory and agent updates.
     # Targeted by Class tag (copied from the activation at registration), not
-    # InstanceIds=["*"], so this can coexist with praxis-patch-management's
+    # InstanceIds=["*"], so this can coexist with patch-management.yaml's
     # apply-all associations. If both are deployed, the OCI hosts are covered
     # by two inventory associations and SSM reports a conflict on them - drop
     # one side if that happens.
@@ -43,6 +43,31 @@ services:
         targets:
           - key: "tag:Class"
             values: ["oci-ubuntu", "oci-oracle-linux"]
+      # Patch Manager reads each repo's updateinfo.xml from the dnf cache and
+      # unpacks .zst ones with the zstd CLI. Docker's repo serves zstd metadata
+      # and Oracle Linux doesn't ship the CLI, so without it every scan fails
+      # ("Failed to successfully read updateinfo.xml files from DNF cache").
+      patch-prerequisites:
+        document_name: "AWS-RunShellScript"
+        schedule_expression: "rate(1 day)"
+        parameters:
+          commands: "command -v zstd >/dev/null || dnf install -y zstd"
+        targets:
+          - key: "tag:Class"
+            values: ["oci-oracle-linux"]
+      # Post-quantum key exchange (ML-KEM hybrids) for SSH and TLS. Since EL9.9,
+      # OpenSSH (9.9) supports mlkem768x25519-sha256, but the DEFAULT crypto
+      # policy doesn't offer it, so OpenSSH 10.1+ clients warn on every login.
+      # The distro's PQ policy module adds it; older clients fall back. Fails
+      # (visibly) on hosts whose crypto-policies predate the module: patch first.
+      crypto-policy-pq:
+        document_name: "AWS-RunShellScript"
+        schedule_expression: "rate(1 day)"
+        parameters:
+          commands: '[ "$(update-crypto-policies --show)" = DEFAULT:PQ ] || { update-crypto-policies --set DEFAULT:PQ && systemctl restart sshd; }'
+        targets:
+          - key: "tag:Class"
+            values: ["oci-oracle-linux"]
 
     # SSM hybrid activations - one per OS so registration_command output makes
     # it obvious which activation an operator is registering against.
@@ -72,17 +97,20 @@ services:
                 priority: ["Required", "Important", "Standard", "Optional", "Extra"]
           classes: []  # Hybrid only - no EC2 patch-group tagging
 
-        # Oracle Linux: approve Security + Bugfix after 7 days, Critical/Important severity.
+        # Oracle Linux: like Ubuntu, approve every update (every advisory
+        # classification and severity, plus updates without an advisory, from
+        # any repo including Docker's) once it has been out for 7 days. No
+        # severity filter: OL bugfix advisories carry none, so one would drop
+        # them all.
         oci-oracle-linux:
           operating_system: "ORACLE_LINUX"
           approved_patches_compliance_level: "HIGH"
           approval_rules:
             - approve_after_days: 7
               compliance_level: "HIGH"
-              enable_non_security: false
+              enable_non_security: true
               patch_filter:
-                classification: ["Security", "Bugfix"]
-                severity: ["Critical", "Important"]
+                classification: ["Security", "Bugfix", "Enhancement"]
           classes: []
 
       maintenance_windows:

@@ -218,3 +218,120 @@ run "unknown_type_rejected" {
 
   expect_failures = [var.config]
 }
+
+# A command stack: the repo's own launcher instead of `docker compose up -d`.
+run "compose_with_command" {
+  command = plan
+
+  variables {
+    config = {
+      praxis = {
+        type         = "compose"
+        repository   = "https://github.com/example/praxis.git"
+        command      = "./launch compose --alpha --note 'two words'"
+        stop_command = "./launch stop"
+        hosts        = { docker-3 = { instance_id = "mi-0000000000000000c" } }
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      output.requests[0].params.STACK_COMMAND == "./launch compose --alpha --note 'two words'" &&
+      output.requests[0].params.STACK_STOP_COMMAND == "./launch stop" &&
+      output.requests[0].params.STACK_NAME == "praxis"
+    )
+    error_message = "command and stop_command become STACK_COMMAND and STACK_STOP_COMMAND, as written"
+  }
+}
+
+run "command_needs_a_compose_app" {
+  command = plan
+
+  variables {
+    config = {
+      script = { type = "ssm", script = "x.sh", command = "./run" }
+    }
+  }
+
+  expect_failures = [var.config]
+}
+
+run "stop_command_needs_a_command" {
+  command = plan
+
+  variables {
+    config = {
+      stack = { type = "compose", repository = "https://github.com/example/x.git", stop_command = "./launch stop" }
+    }
+  }
+
+  expect_failures = [var.config]
+}
+
+# Secrets: env var -> services.secrets key; only ARNs reach the parameters.
+run "compose_with_secrets" {
+  command = plan
+
+  variables {
+    secret_arns = {
+      "huggingface/hf_token" = "arn:aws:secretsmanager:us-east-2:123456789012:secret:platformer/test/huggingface/hf_token-AbCd"
+      "other/key"            = "arn:aws:secretsmanager:us-east-2:123456789012:secret:platformer/test/other/key-EfGh"
+    }
+    aws_region = "us-east-2"
+    config = {
+      praxis = {
+        type       = "compose"
+        repository = "https://github.com/example/praxis.git"
+        secrets    = { HF_TOKEN = "huggingface/hf_token", OTHER = "other/key" }
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      output.requests[0].params.STACK_SECRETS == "HF_TOKEN=arn:aws:secretsmanager:us-east-2:123456789012:secret:platformer/test/huggingface/hf_token-AbCd OTHER=arn:aws:secretsmanager:us-east-2:123456789012:secret:platformer/test/other/key-EfGh" &&
+      output.requests[0].params.STACK_REGION == "us-east-2"
+    )
+    error_message = "secrets become NAME=ARN pairs (sorted) plus the region"
+  }
+
+  assert {
+    condition     = length(output.requests[0].environment) == 0
+    error_message = "Secret values never go into the environment (the SSM document)"
+  }
+}
+
+run "secrets_must_be_declared" {
+  command = plan
+
+  variables {
+    secret_arns = {}
+    config = {
+      praxis = {
+        type       = "compose"
+        repository = "https://github.com/example/praxis.git"
+        secrets    = { HF_TOKEN = "huggingface/hf_token" }
+      }
+    }
+  }
+
+  expect_failures = [var.config]
+}
+
+run "secret_names_are_env_var_names" {
+  command = plan
+
+  variables {
+    secret_arns = { "huggingface/hf_token" = "arn:aws:secretsmanager:us-east-2:1:secret:x" }
+    config = {
+      praxis = {
+        type       = "compose"
+        repository = "https://github.com/example/praxis.git"
+        secrets    = { "HF-TOKEN" = "huggingface/hf_token" }
+      }
+    }
+  }
+
+  expect_failures = [var.config]
+}

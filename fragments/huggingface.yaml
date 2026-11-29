@@ -1,0 +1,22 @@
+# HuggingFace token, for deployments that download from the Hub (authenticated
+# requests avoid the anonymous rate limits). Load it next to the fragments that
+# use it, in each workspace that needs it:
+#   praxis workspace:      fragments = ["arc", ..., "huggingface"]
+#   management workspace:  fragments = [..., "praxis", "huggingface"]
+#
+# Copied from HF_TOKEN in Platformer's .env into Secrets Manager as
+# platformer/<namespace>/huggingface/hf_token (one copy per workspace, since
+# namespaces differ). `access: account` lets any principal in the account read
+# it, so instance roles and the hybrid role need no extra IAM.
+#
+# Readers: arc.yaml's praxis playbook (writes it into Praxis's .env on the EC2
+# instance) and praxis.yaml's compose app (`secrets: {HF_TOKEN: ...}`, read by
+# docker-3 at deploy time).
+
+services:
+  secrets:
+    huggingface/hf_token:
+      source_secret_id: "HF_TOKEN"
+      source_provider: "dotenv"
+      description: "HuggingFace API token for authenticated model downloads"
+      access: account

@@ -22,6 +22,20 @@
 #   STACK_PATH        compose project directory inside the repo (default .)
 #   STACK_DIRECTORY   checkout location (default /opt/stacks/$STACK_NAME)
 #   STACK_PORTS       space-separated host firewall openings: 443/tcp 51000-51999/udp
+#   STACK_COMMAND     optional shell command, run from the project directory in
+#                     place of `docker compose up -d`, for repos with their own
+#                     launcher. The unit runs it in the foreground (Restart=always,
+#                     the .env in its environment, COMPOSE_PROJECT_NAME set to the
+#                     stack's name) and is restarted when the commit, .env or
+#                     command changes. Building images is left to the command.
+#   STACK_STOP_COMMAND optional shell command run when that unit stops. Leftover
+#                     containers of the project (including `compose run`
+#                     one-offs, which `down` ignores) are removed after it.
+#   STACK_SECRETS     optional "NAME=<Secrets Manager ARN> ..." pairs: each value
+#                     is read with the host's credentials (in STACK_REGION) and
+#                     appended to the .env as NAME='value'. Installs the AWS CLI
+#                     when missing. A changed value counts as a changed .env.
+#   STACK_REGION      region of those secrets
 #
 # Ports published by Docker (`ports:` in compose) bypass the INPUT chain, so
 # STACK_PORTS is for services on the host's network (network_mode: host).
@@ -33,6 +47,7 @@
 # The installed copy of this script also serves the unit:
 #   compose-stack.sh firewall <name>   re-apply the stack's firewall rules
 #   compose-stack.sh unfirewall <name> remove them
+#   compose-stack.sh reap <name>       remove the project's leftover containers
 
 set -euo pipefail
 
@@ -118,10 +133,21 @@ firewall_open() {
   log "firewall ($backend): opened $(tr '\n' ' ' <"$wanted")"
 }
 
-# Unit entry points: `compose-stack.sh firewall|unfirewall <name>`
+# Remove every container of the compose project, running or not. Compose
+# labels them all, including `docker compose run` one-offs, which neither
+# `down` nor a plain `ps` sees. Named volumes are kept.
+reap() {
+  local ids
+  command -v docker >/dev/null 2>&1 || return 0
+  ids=$(docker ps -aq --filter "label=com.docker.compose.project=$1")
+  [ -z "$ids" ] || { docker rm -f $ids >/dev/null; log "removed leftover containers of $1"; }
+}
+
+# Unit entry points: `compose-stack.sh firewall|unfirewall|reap <name>`
 case "${1:-}" in
   firewall) firewall_open "${2:?stack name}"; exit 0 ;;
   unfirewall) firewall_close "${2:?stack name}"; exit 0 ;;
+  reap) reap "${2:?stack name}"; exit 0 ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -190,6 +216,50 @@ ensure_packages() {
 }
 
 # ---------------------------------------------------------------------------
+# Secrets: read at deploy time with the host's own AWS credentials (instance
+# profile on EC2; on hybrid hosts the SSM agent keeps the role's credentials in
+# /root/.aws/credentials), so only ARNs travel in the SSM document.
+# ---------------------------------------------------------------------------
+
+ensure_aws_cli() {
+  command -v aws >/dev/null 2>&1 && return 0
+  [ "${STACK_SKIP_PACKAGES:-0}" = 1 ] && die "the aws CLI is needed to read secrets"
+  log "installing the AWS CLI (v2, Amazon's installer)"
+  if ! command -v unzip >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -yq unzip
+    else
+      dnf install -y unzip
+    fi
+  fi
+  local tmp
+  tmp=$(mktemp -d)
+  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "$tmp/awscliv2.zip"
+  unzip -q "$tmp/awscliv2.zip" -d "$tmp"
+  "$tmp/aws/install" --update >/dev/null
+  rm -rf "$tmp"
+}
+
+# Append STACK_SECRETS ("NAME=<ARN> ...") to the .env as NAME='value'.
+# Values are never printed.
+write_secrets() {
+  local env_file=$1 pair name arn value
+  [ -n "${STACK_SECRETS:-}" ] || return 0
+  [ -n "${STACK_REGION:-}" ] || die "STACK_SECRETS needs STACK_REGION"
+  ensure_aws_cli
+  for pair in $STACK_SECRETS; do
+    name=${pair%%=*} arn=${pair#*=}
+    value=$(aws secretsmanager get-secret-value --region "$STACK_REGION" --secret-id "$arn" \
+      --query SecretString --output text) || die "could not read the secret for $name ($arn)"
+    case "$value" in
+      *"'"* | *$'\n'*) die "the secret for $name has a single quote or a line break, which the .env can't hold" ;;
+    esac
+    printf "%s='%s'\n" "$name" "$value" >>"$env_file"
+    log "secret $name: ${arn##*:secret:}"
+  done
+}
+
+# ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
 
@@ -210,7 +280,10 @@ mkdir -p "$STATE" "$LOCK_DIR"
 exec 9>"$LOCK_DIR/stack-$STACK_NAME.lock"
 flock -w 3600 9 || die "another run holds the lock"
 
-compose() { docker compose --project-directory "$PROJECT_DIR" --project-name "$STACK_NAME" "$@"; }
+# Run from the project directory: compose resolves COMPOSE_FILE (from the .env)
+# against the working directory, not --project-directory, and SSM runs this
+# script from a directory of its own.
+compose() { (cd "$PROJECT_DIR" && docker compose --project-directory "$PROJECT_DIR" --project-name "$STACK_NAME" "$@"); }
 
 stack_down() {
   if [ -f "$UNIT_DIR/$UNIT" ]; then
@@ -218,7 +291,11 @@ stack_down() {
     rm -f "$UNIT_DIR/$UNIT"
     systemctl daemon-reload
   fi
-  if [ -d "$PROJECT_DIR" ] && command -v docker >/dev/null 2>&1; then
+  if [ -n "${STACK_COMMAND:-}" ]; then
+    # Command stacks stopped with their unit (stop command, then reap); this
+    # catches anything left when the unit wasn't running.
+    reap "$STACK_NAME"
+  elif [ -d "$PROJECT_DIR" ] && command -v docker >/dev/null 2>&1; then
     # Name every profile, or profiled services would be left running.
     local args=() profile
     while read -r profile; do
@@ -254,6 +331,26 @@ checkout() {
   git -C "$DIRECTORY" rev-parse HEAD
 }
 
+# Write the unit's script for a command stack ($STATE/start or $STATE/stop):
+# the command as given, run by bash from the project directory. Returns 0 when
+# the script changed.
+stack_script() {
+  local file="$STATE/$1" tmp
+  tmp=$(mktemp)
+  {
+    echo '#!/bin/bash'
+    echo "# Managed by platformer (compose-stack.sh): the stack's $1 command."
+    printf 'cd %q || exit 1\n' "$PROJECT_DIR"
+    printf '%s\n' "$2"
+  } >"$tmp"
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  install -m 0755 "$tmp" "$file"
+  rm -f "$tmp"
+}
+
 stack_up() {
   local before after env_before="" env_after docker_bin
   [ "${STACK_SKIP_PACKAGES:-0}" = 1 ] || ensure_packages
@@ -269,8 +366,9 @@ stack_up() {
   if [ -n "${APP_ENV_FILE:-}" ]; then
     install -m 0600 "$APP_ENV_FILE" "$PROJECT_DIR/.env"
   else
-    : >"$PROJECT_DIR/.env"
+    install -m 0600 /dev/null "$PROJECT_DIR/.env"
   fi
+  write_secrets "$PROJECT_DIR/.env"
   env_after=$(sha256sum <"$PROJECT_DIR/.env")
 
   # Firewall: record what is wanted, apply it now and on every unit start.
@@ -286,7 +384,38 @@ stack_up() {
   # The unit starts the stack at boot (after docker) and re-applies the
   # firewall first. Containers keep their own restart policies.
   docker_bin=$(command -v docker)
-  local unit_tmp
+  local unit_tmp service changed=false
+  if [ -n "${STACK_COMMAND:-}" ]; then
+    # Command stacks: the repo's own launcher, in the foreground, kept running.
+    # The commands live in scripts so they need no escaping for systemd.
+    stack_script start "$STACK_COMMAND" && changed=true
+    if [ -n "${STACK_STOP_COMMAND:-}" ]; then
+      stack_script stop "$STACK_STOP_COMMAND" && changed=true
+    else
+      rm -f "$STATE/stop"
+    fi
+    service="Type=simple
+WorkingDirectory=$PROJECT_DIR
+Environment=COMPOSE_PROJECT_NAME=$STACK_NAME
+EnvironmentFile=-$PROJECT_DIR/.env
+ExecStartPre=$LIB_DIR/compose-stack.sh firewall $STACK_NAME
+ExecStart=/bin/bash $STATE/start${STACK_STOP_COMMAND:+
+ExecStop=/bin/bash $STATE/stop}
+ExecStopPost=$LIB_DIR/compose-stack.sh reap $STACK_NAME
+ExecStopPost=$LIB_DIR/compose-stack.sh unfirewall $STACK_NAME
+Restart=always
+RestartSec=30
+TimeoutStopSec=300"
+  else
+    service="Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=$PROJECT_DIR
+ExecStartPre=$LIB_DIR/compose-stack.sh firewall $STACK_NAME
+ExecStart=$docker_bin compose --project-name $STACK_NAME up -d --remove-orphans
+ExecStop=$docker_bin compose --project-name $STACK_NAME stop
+ExecStopPost=$LIB_DIR/compose-stack.sh unfirewall $STACK_NAME
+TimeoutStartSec=0"
+  fi
   unit_tmp=$(mktemp)
   cat >"$unit_tmp" <<EOF
 # Managed by platformer (compose-stack.sh). Changes are overwritten.
@@ -297,25 +426,38 @@ After=docker.service network-online.target
 Wants=network-online.target
 
 [Service]
-Type=oneshot
-RemainAfterExit=yes
-WorkingDirectory=$PROJECT_DIR
-ExecStartPre=$LIB_DIR/compose-stack.sh firewall $STACK_NAME
-ExecStart=$docker_bin compose --project-name $STACK_NAME up -d --remove-orphans
-ExecStop=$docker_bin compose --project-name $STACK_NAME stop
-ExecStopPost=$LIB_DIR/compose-stack.sh unfirewall $STACK_NAME
-TimeoutStartSec=0
+$service
 
 [Install]
 WantedBy=multi-user.target
 EOF
   if ! cmp -s "$unit_tmp" "$UNIT_DIR/$UNIT" 2>/dev/null; then
+    # Switching between compose and command stacks: stop the old kind first,
+    # with its own stop steps, so it doesn't keep running beside the new one.
+    if [ -f "$UNIT_DIR/$UNIT" ] && [ "$(grep -m1 '^Type=' "$UNIT_DIR/$UNIT")" != "$(grep -m1 '^Type=' "$unit_tmp")" ]; then
+      log "stack kind changed: stopping the old $UNIT"
+      systemctl stop "$UNIT" || true
+    fi
     install -m 0644 "$unit_tmp" "$UNIT_DIR/$UNIT"
     systemctl daemon-reload
     log "installed $UNIT"
+    changed=true
   fi
   rm -f "$unit_tmp"
   systemctl enable "$UNIT" >/dev/null 2>&1
+
+  if [ -n "${STACK_COMMAND:-}" ]; then
+    # The unit is the stack. Restart it when anything it runs changed;
+    # otherwise `start` is a no-op while it runs (Restart=always heals crashes).
+    if [ "$before" != "$after" ] || [ "$env_before" != "$env_after" ] || $changed; then
+      log "source, environment or command changed: restarting $UNIT"
+      systemctl restart "$UNIT"
+    else
+      systemctl start "$UNIT"
+    fi
+    log "$UNIT: $(systemctl is-active "$UNIT" || true) (logs: journalctl -u $UNIT)"
+    return 0
+  fi
 
   # Bring it up. Rebuild only when the source or the environment changed;
   # otherwise `up -d` is a cheap self-heal (it recreates what went missing).

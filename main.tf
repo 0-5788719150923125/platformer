@@ -689,6 +689,10 @@ module "applications" {
   # Standalone applications config (declared directly under services.applications),
   # with list values in `environment` joined (see local.applications_config)
   config = local.applications_config
+
+  # Secrets apps may name in `secrets` (services.secrets), read by the host at deploy time
+  secret_arns = local.secrets_enabled ? module.secrets[0].replicated_secret_arns : {}
+  aws_region  = local.aws_region
 }
 
 # arcbot Module

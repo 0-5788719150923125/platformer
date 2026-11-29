@@ -92,6 +92,9 @@ services:
       directory: string  # Checkout location (default: /opt/stacks/<name>)
       profiles: []  # list(string) - Compose profiles to run (becomes COMPOSE_PROFILES)
       ports: []  # list(string) - Host firewall openings, e.g. "443/tcp", "51000-51999/udp"
+      command: string
+      stop_command: string  # Run when the unit stops, e.g. "./launch stop" (default: none)
+      secrets: {}  # map(string)
       playbook: string  # Playbook directory name in applications/ansible/ or <module>/ansible/
       playbook_file: string  # Playbook filename within playbook directory (default: playbook.yml)
       chart: string  # Chart name (e.g., "ingress-nginx") (default: ingress-nginx)
@@ -118,6 +121,8 @@ This module supports the following arguments:
 |----------|------|----------|-------------|-----|
 | `application_requests` | `list(object)` | No | Application installation requests from compute module (dependency inversion) | [./applications/variables.tf:1](./applications/variables.tf#L1) |
 | `config` | `map(object)` | No | Standalone application definitions from services.applications (not tied to compute classes) | [./applications/variables.tf:51](./applications/variables.tf#L51) |
+| `secret_arns` | `map` | No | Secrets that applications may name in `secrets`: key under services.secrets -> ARN | [./applications/variables.tf:178](./applications/variables.tf#L178) |
+| `aws_region` | `string` | No | Region of the secrets (hosts read them at deploy time) | [./applications/variables.tf:184](./applications/variables.tf#L184) |
 
 ### Attributes
 

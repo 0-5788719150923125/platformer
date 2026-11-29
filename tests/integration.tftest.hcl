@@ -322,7 +322,7 @@ run "patch_management_with_maintenance_windows" {
 
   variables {
     aws_profile = "example-platform-dev"
-    fragments   = ["patch-management"]
+    fragments   = ["patch-baselines"]
   }
 
   assert {

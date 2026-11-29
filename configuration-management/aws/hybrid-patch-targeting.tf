@@ -4,8 +4,11 @@
 # only handles EC2 instances (its tagging path uses ec2:CreateTags), so hybrid
 # hosts on Oracle Cloud, Azure, on-prem, etc. get this dedicated path.
 #
-# Registration applies the SSM resource tag inline:
-#   ssm-setup-cli -register ... -tags 'Key=<tag_key>,Value=<tag_value>'
+# The tag comes from the hybrid activation (hybrid-activations.tf), which SSM
+# copies onto each instance at registration; ssm-setup-cli has no -tags flag for
+# on-prem hosts. Hosts registered before an activation carried the tag must be
+# tagged by hand: aws ssm add-tags-to-resource --resource-type ManagedInstance
+#   --resource-id mi-... --tags Key=<tag_key>,Value=<tag_value>
 
 locals {
   hybrid_targeting_windows = {

@@ -31,14 +31,21 @@ locals {
 
       # compose: the stack's source and host settings, passed to
       # applications/scripts/compose-stack.sh as parameters
-      stack_params = app.type == "compose" ? {
+      stack_params = app.type == "compose" ? merge({
         STACK_NAME       = name
         STACK_REPOSITORY = app.repository == null ? "" : app.repository
         STACK_REF        = coalesce(app.ref, "HEAD")
         STACK_PATH       = app.path
         STACK_DIRECTORY  = coalesce(app.directory, "/opt/stacks/${name}")
         STACK_PORTS      = join(" ", app.ports)
-      } : {}
+        },
+        app.command == null ? {} : { STACK_COMMAND = app.command },
+        app.stop_command == null ? {} : { STACK_STOP_COMMAND = app.stop_command },
+        length(app.secrets) == 0 ? {} : {
+          STACK_SECRETS = join(" ", [for env_name in sort(keys(app.secrets)) : "${env_name}=${var.secret_arns[app.secrets[env_name]]}"])
+          STACK_REGION  = coalesce(var.aws_region, "")
+        },
+      ) : {}
     })
   }
 

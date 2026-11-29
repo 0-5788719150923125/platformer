@@ -18,10 +18,17 @@ This module creates no AWS resources - it's a pure data pipeline. Takes applicat
 
 - installs Docker Engine and the compose plugin from Docker's repositories when missing (apt, dnf, Amazon Linux)
 - checks out `repository` at `ref` into `directory` (default `/opt/stacks/<name>`)
-- writes `environment` as the project's `.env` (`profiles` becomes `COMPOSE_PROFILES`)
+- writes `environment` as the project's `.env` (`profiles` becomes `COMPOSE_PROFILES`; a `COMPOSE_FILE` in it picks the compose files)
 - opens `ports` in the host firewall (iptables, firewalld or ufw), as runtime rules tagged with the stack's name, re-applied by the unit at every start
 - installs and enables `stack-<name>.service`, so the stack comes back after a reboot
 - runs `docker compose up -d`, with `--build` when the commit or `.env` changed
+
+With `command`, the repository's own launcher runs instead of `docker compose up -d`: the unit runs the command (a shell command, run by bash from the project directory, with the `.env` in its environment and `COMPOSE_PROJECT_NAME` set to the app's name) in the foreground and keeps it running (`Restart=always`). It restarts when the commit, `.env` or command changes; builds are the launcher's business. `stop_command` runs whenever the unit stops, and any containers left in the project after it (including `docker compose run` one-offs, which `down` ignores) are removed. `fragments/praxis.yaml` runs Praxis this way:
+
+```yaml
+      command: ./launch compose --alpha --device cpu --port 80 --host-name alpha.src.eco --headless --no-dashboard
+      stop_command: ./launch stop
+```
 
 Removing a compose app from state runs the script with `APP_ACTION=down` on its hosts before the association goes: containers (including profiled ones), unit, firewall rules and checkout are removed, while named volumes are kept. Ports that Docker publishes bypass the INPUT chain, so `ports` is only for host-network services. Cloud firewalls (security groups, OCI security lists) are not managed.
 

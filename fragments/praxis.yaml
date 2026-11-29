@@ -1,0 +1,58 @@
+# Praxis (github.com/0-5788719150923125/praxis): the built-in alpha experiment
+# in Docker on docker-3, the free tier's Arm host (Oracle Linux 9, 4 OCPU /
+# 24 GB, no GPU). Deployed with the management workspace:
+#   terraform workspace select management   (terraform.tfvars.management)
+#
+# The `compose` application type checks out the repository and, because this
+# app sets `command`, runs Praxis's own launcher instead of `docker compose up
+# -d`: stack-praxis.service runs the command from the checkout in the
+# foreground and keeps it running (also after reboots, e.g. a patch window).
+# The launcher does the rest: it picks compose.ARM.yml on Arm (CPU build,
+# ubuntu:24.04 base), builds the image when its inputs change, and runs the
+# trainer in a container. The service restarts when the commit or the command
+# changes (the association converges every 30 minutes). Lifecycle:
+# applications/scripts/compose-stack.sh.
+#
+#   --device cpu     alpha asks for cuda:0; docker-3 has no GPU
+#   --port 80        a standard web app: Docker publishes 80:80, and the
+#                    container may bind it. Explicit, so the launcher never
+#                    rolls it to another port.
+#   --host-name alpha.src.eco
+#                    the A record for docker-3 (Praxis names the server by it;
+#                    the UI works under any origin)
+#   --headless --no-dashboard
+#                    server mode: no terminal UI (there's no TTY under systemd),
+#                    web streaming stays on
+#
+# `./launch stop` stops the run gracefully (the trainer gets 60s to save its
+# state); the service runs it on every stop, then removes any leftovers.
+# Logs: journalctl -u stack-praxis on docker-3.
+#
+# The web app listens on 0.0.0.0:80 in the container and Docker publishes it
+# (which bypasses the host firewall). In the cloud firewall, docker-3's own
+# network security group opens TCP 80 (oci workspace, fragments/oci.yaml,
+# oci.ingress on the arm class); the subnet's shared security list allows 80
+# too. Praxis also publishes 29500 (torch distributed); nothing opens it in the
+# cloud firewall. The web UI calls its API at window.location.origin, so it
+# works under any hostname.
+#
+# Open it at http://alpha.src.eco (an A record to docker-3's public IP,
+# 129.159.66.224; OCI gives instances no public hostname to CNAME to).
+
+services:
+  applications:
+    praxis:
+      type: compose
+      repository: https://github.com/0-5788719150923125/praxis.git
+      ref: main
+      command: ./launch compose --alpha --device cpu --port 80 --host-name alpha.src.eco --headless --no-dashboard
+      stop_command: ./launch stop
+      # Authenticated Hub downloads (no anonymous rate limits). The token comes
+      # from huggingface.yaml (load it in this workspace too); docker-3 reads it
+      # from Secrets Manager at deploy time into the stack's .env, which
+      # Praxis's compose file passes to the container.
+      secrets:
+        HF_TOKEN: huggingface/hf_token
+      hosts:
+        docker-3:
+          instance_id: mi-0fd41f4b203f0ff4e

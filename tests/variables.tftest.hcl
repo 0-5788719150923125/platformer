@@ -127,7 +127,7 @@ run "old_states_variable_fails" {
 
   variables {
     fragments = []
-    states    = ["praxis-src"]
+    states    = ["src"]
   }
 
   expect_failures = [var.states]
