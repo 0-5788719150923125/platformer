@@ -568,10 +568,15 @@ resource "terraform_data" "taint" {
 # replacing - and wiping - the volume. Only instances with an assigned subnet
 # appear here; default-VPC instances (subnet_id == null) are excluded and fall
 # back to the instance AZ in volume_requests.
+#
+# Keyed on the class's network_name (configuration), not on the subnet ID: when
+# the network is created in the same plan, its subnet IDs are unknown, and a
+# for_each filtered on them has unknown keys, which fails the plan. The IDs only
+# go in the values; this data source then reads at apply time.
 data "aws_subnet" "instance" {
   for_each = {
-    for k, subnet_id in local.instance_subnet_assignments : k => subnet_id
-    if subnet_id != null
+    for k, instance in local.tenant_instances : k => local.instance_subnet_assignments[k]
+    if local.ec2_classes[instance.class].network_name != null
   }
 
   id = each.value
