@@ -57,7 +57,7 @@ services:
       type: compose
       repository: https://github.com/0-5788719150923125/praxis.git
       ref: main
-      command: ./launch compose --alpha --device cpu --port 2100 --host-name https://alpha.src.eco --headless --no-dashboard
+      command: ./launch compose --alpha --device cpu --port 2100 --host-name https://alpha.src.eco --keep 3 --headless --no-dashboard
       stop_command: ./launch stop
       environment:
         # Turns on Praxis's Traefik; its router rule and certificate name
